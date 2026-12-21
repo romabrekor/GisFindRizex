@@ -135,8 +135,9 @@ def wa_link(phone: str, text: str = "") -> str:
     return f"https://wa.me/{d}" + (f"?text={quote(text)}" if text else "")
 
 
-async def search(query: str, exclude: set) -> tuple[list[dict], int]:
+async def search(query: str, exclude: set) -> tuple[list[dict], int, dict]:
     leads, seen, hidden = [], set(), 0
+    stats = {"seen": 0, "with_site": 0, "no_phone": 0}
     async with httpx.AsyncClient(timeout=20) as client:
         for page in range(1, PAGES + 1):
             r = await client.get(API, params={
@@ -148,6 +149,10 @@ async def search(query: str, exclude: set) -> tuple[list[dict], int]:
                 "fields": "items.contact_groups,items.address_name",
             })
             data = r.json()
+            meta = data.get("meta") or {}
+            if meta.get("code", 200) != 200:
+                msg = (meta.get("error") or {}).get("message") or f"код {meta.get('code')}"
+                raise RuntimeError(f"2ГИС: {msg}")
             items = (data.get("result") or {}).get("items") or []
             if not items:
                 break
@@ -155,8 +160,13 @@ async def search(query: str, exclude: set) -> tuple[list[dict], int]:
                 if it["id"] in seen:
                     continue
                 seen.add(it["id"])
+                stats["seen"] += 1
                 c = parse_contacts(it)
-                if c["website"] or not c["phones"]:
+                if c["website"]:
+                    stats["with_site"] += 1
+                    continue
+                if not c["phones"]:
+                    stats["no_phone"] += 1
                     continue
                 if it["id"] in exclude:
                     hidden += 1  # уже в работе
@@ -169,9 +179,9 @@ async def search(query: str, exclude: set) -> tuple[list[dict], int]:
                     "socials": ", ".join(sorted(set(c["socials"]))),
                 })
                 if len(leads) >= MAX_LEADS:
-                    return leads, hidden
+                    return leads, hidden, stats
             await asyncio.sleep(0.3)
-    return leads, hidden
+    return leads, hidden, stats
 
 
 # ---------- ИИ ----------
@@ -349,13 +359,21 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.message.text.strip()
     wait = await update.message.reply_text(f"🔎 Ищу «{query}»...")
     try:
-        leads, hidden = await search(query, contacted_ids(uid))
+        leads, hidden, st = await search(query, contacted_ids(uid))
     except Exception as e:
         await wait.edit_text(f"Ошибка поиска: {e}\nПроверь ключ 2ГИС и попробуй ещё раз.")
         return
     if not leads:
         extra = f" ({hidden} уже в работе, скрыл)" if hidden else ""
-        await wait.edit_text(f"Новых компаний без сайта не нашёл{extra}. Попробуй другую нишу или город.")
+        text = (f"Новых компаний без сайта не нашёл{extra}.\n\n"
+                f"🔍 Диагностика: 2ГИС отдал {st['seen']} компаний, "
+                f"с сайтом — {st['with_site']}, без телефона в данных — {st['no_phone']}.")
+        if st["seen"] == 0:
+            text += "\n\n2ГИС ничего не вернул: проверь, что ключ активен и написан без пробелов."
+        elif st["no_phone"] == st["seen"]:
+            text += ("\n\n⚠️ 2ГИС не отдаёт телефоны по этому ключу (демо-ключ ограничен). "
+                     "Нужен ключ с доступом к контактам организаций.")
+        await wait.edit_text(text)
         return
 
     rows = save_leads(uid, query, leads)
