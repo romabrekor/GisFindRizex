@@ -25,7 +25,10 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-DGIS_KEY = os.environ["DGIS_KEY"]
+DGIS_KEY = os.getenv("DGIS_KEY")  # нужен только для SOURCE=2gis
+SOURCE = os.getenv("SOURCE", "osm")  # "osm" (бесплатно) или "2gis" (нужен ключ с доступом к контактам)
+if SOURCE == "2gis" and not DGIS_KEY:
+    raise SystemExit("Для SOURCE=2gis нужен DGIS_KEY")
 ANTHROPIC_KEY = os.getenv("ANTHROPIC_KEY")
 OPENROUTER_KEY = os.getenv("OPENROUTER_KEY")  # если задан, используется вместо Claude
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-chat")
@@ -52,7 +55,7 @@ STATUS_NAMES = {
 SYSTEM_PROMPT = """Ты пишешь ПЕРВОЕ сообщение владельцу малого бизнеса в WhatsApp/Telegram от фрилансера, который делает сайты.
 Правила:
 - по-русски, 3-4 коротких предложения, живым человеческим тоном, на «вы»;
-- скажи, что нашёл компанию в 2ГИС и заметил, что у неё нет сайта;
+- скажи, что нашёл компанию на картах и заметил, что у неё нет сайта;
 - одна конкретная польза для ЭТОЙ ниши (например, клиенты ищут в Яндексе/Google, заявки онлайн, доверие);
 - в конце лёгкий вопрос-приглашение, без давления и без «купите сейчас»;
 - не выдумывай фактов о компании (отзывы, рейтинг, историю), используй только данные из запроса;
@@ -130,12 +133,14 @@ def wa_link(phone: str, text: str = "") -> str:
     d = re.sub(r"\D", "", phone)
     if len(d) == 11 and d.startswith("8"):
         d = "7" + d[1:]
+    elif len(d) == 10:
+        d = "7" + d
     if not d:
         return ""
     return f"https://wa.me/{d}" + (f"?text={quote(text)}" if text else "")
 
 
-async def search(query: str, exclude: set) -> tuple[list[dict], int, dict]:
+async def search_2gis(query: str, exclude: set) -> tuple[list[dict], int, dict]:
     leads, seen, hidden = [], set(), 0
     stats = {"seen": 0, "with_site": 0, "no_phone": 0}
     async with httpx.AsyncClient(timeout=20) as client:
@@ -182,6 +187,193 @@ async def search(query: str, exclude: set) -> tuple[list[dict], int, dict]:
                     return leads, hidden, stats
             await asyncio.sleep(0.3)
     return leads, hidden, stats
+
+
+# ---------- OpenStreetMap (бесплатный источник, ключ не нужен) ----------
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+OSM_HEADERS = {"User-Agent": "leadbot/1.0 (personal telegram bot)"}
+
+MULTIWORD_CITIES = [
+    "нижний новгород", "нижний тагил", "набережные челны", "великий новгород",
+    "старый оскол", "великие луки", "горно-алтайск", "усть-каменогорск",
+]
+
+# ключевые слова ниши -> теги OpenStreetMap (конкретные ниши выше общих)
+NICHES = [
+    (("стоматолог", "зубн"), [("amenity", "dentist"), ("healthcare", "dentist")]),
+    (("шиномонтаж",), [("shop", "tyres")]),
+    (("автомойк",), [("amenity", "car_wash")]),
+    (("автосервис", "ремонт авто", " сто ", "автомастерск"), [("shop", "car_repair")]),
+    (("салон красот", "парикмахерск", "барбершоп", "барбер", "маникюр", "ногтев", "косметолог"),
+     [("shop", "hairdresser"), ("shop", "beauty")]),
+    (("спортзал", "фитнес", "тренажерн", "тренажёрн"),
+     [("leisure", "fitness_centre"), ("leisure", "sports_centre")]),
+    (("сантехник",), [("craft", "plumber")]),
+    (("электрик",), [("craft", "electrician")]),
+    (("мастер на час", "муж на час", "ремонт квартир", "строител"),
+     [("craft", "handyman"), ("craft", "builder")]),
+    (("ремонт обув", "сапожник"), [("craft", "shoemaker"), ("shop", "shoe_repair")]),
+    (("ремонт телефон", "ремонт техник", "ремонт ноутбук", "сервисный центр"),
+     [("craft", "electronics_repair"), ("shop", "mobile_phone")]),
+    (("ателье", "пошив"), [("craft", "tailor"), ("shop", "tailor")]),
+    (("кафе",), [("amenity", "cafe")]),
+    (("ресторан",), [("amenity", "restaurant")]),
+    (("пекарн", "булочн", "кондитер"), [("shop", "bakery"), ("shop", "pastry")]),
+    (("цветы", "цветоч", "флорист"), [("shop", "florist")]),
+    (("аптек",), [("amenity", "pharmacy")]),
+    (("ветеринар", "ветклиник"), [("amenity", "veterinary")]),
+    (("клиник", "медцентр", "врач"), [("amenity", "clinic"), ("amenity", "doctors")]),
+    (("юрист", "адвокат", "нотариус"), [("office", "lawyer"), ("office", "notary")]),
+    (("массаж",), [("shop", "massage")]),
+    (("химчистк",), [("shop", "dry_cleaning")]),
+    (("прачечн",), [("shop", "laundry")]),
+    (("фотограф", "фотостуди"), [("craft", "photographer"), ("shop", "photo")]),
+    (("гостиниц", "отель", "хостел"),
+     [("tourism", "hotel"), ("tourism", "hostel"), ("tourism", "guest_house")]),
+    (("баня", "саун"), [("leisure", "sauna"), ("amenity", "public_bath")]),
+    (("такси",), [("amenity", "taxi")]),
+    (("детский сад", "садик"), [("amenity", "kindergarten")]),
+    (("танц",), [("amenity", "dancing_school")]),
+    (("тату", "татуировк"), [("shop", "tattoo")]),
+    (("зоомагазин", "зоотовар"), [("shop", "pet")]),
+    (("мебел",), [("shop", "furniture"), ("craft", "carpenter")]),
+    (("окна", "окон"), [("craft", "window_construction")]),
+]
+
+
+def split_query(text: str) -> tuple[str, str]:
+    """'стоматология Казань' -> ('стоматология', 'Казань'); можно через запятую."""
+    t = text.strip()
+    if "," in t:
+        niche, city = t.rsplit(",", 1)
+        return niche.strip(), city.strip()
+    low = t.lower()
+    for c in MULTIWORD_CITIES:
+        if low.endswith(c):
+            return t[: len(t) - len(c)].strip(), t[len(t) - len(c):].strip()
+    parts = t.split()
+    if len(parts) < 2:
+        return t, ""
+    return " ".join(parts[:-1]), parts[-1]
+
+
+def niche_selectors(niche: str) -> tuple[list[str], str]:
+    q = f" {niche.lower()} "
+    for keys, tags in NICHES:
+        if any(k in q for k in keys):
+            return [f'["{k}"="{v}"]' for k, v in tags], "по категории"
+    words = re.findall(r"[а-яёa-z]{4,}", niche.lower())
+    if not words:
+        raise RuntimeError("Не понял нишу. Пример: «стоматология Казань».")
+    rx = "|".join(f"{w[:5]}|{w[:5].capitalize()}" for w in words)
+    return [f'["name"~"{rx}"]'], "по названию"
+
+
+def build_query(selectors: list[str], area_decl: str, area_filter: str) -> str:
+    absent = '[!"website"][!"contact:website"][!"url"][!"contact:url"]'
+    lines = []
+    for sel in selectors:
+        for pk in ("phone", "contact:phone"):
+            lines.append(f'nwr{sel}["{pk}"]{absent}{area_filter};')
+    return f"[out:json][timeout:60];{area_decl}(" + "".join(lines) + ");out center tags 300;"
+
+
+def pick_phone(raw: str) -> str:
+    parts = [p.strip() for p in re.split(r"[;,]", raw) if p.strip()]
+    if not parts:
+        return ""
+    for p in parts:  # мобильный номер лучше: на него работает WhatsApp
+        if re.match(r"^(7|8)?9\d{9}$", re.sub(r"\D", "", p)):
+            return p
+    return parts[0]
+
+
+async def geocode(client: httpx.AsyncClient, city: str):
+    base = {"q": city, "format": "json", "limit": 1, "accept-language": "ru",
+            "countrycodes": "ru,kz,by,uz,kg,az,ge,am,ua"}
+    for extra in ({"featuretype": "settlement"}, {}):
+        r = await client.get(NOMINATIM, params={**base, **extra}, headers=OSM_HEADERS)
+        res = r.json()
+        if res:
+            return res[0]
+        await asyncio.sleep(1)  # правила Nominatim: не чаще 1 запроса в секунду
+    return None
+
+
+async def run_overpass(client: httpx.AsyncClient, query: str) -> list[dict]:
+    last = ""
+    for url in OVERPASS_URLS:
+        try:
+            r = await client.post(url, data={"data": query}, headers=OSM_HEADERS, timeout=90)
+            if r.status_code == 200:
+                return r.json().get("elements", [])
+            last = f"HTTP {r.status_code}"
+        except Exception as e:
+            last = str(e) or type(e).__name__
+    raise RuntimeError(f"OpenStreetMap сейчас недоступен ({last}). Попробуй через минуту.")
+
+
+async def search_osm(query: str, exclude: set) -> tuple[list[dict], int, dict]:
+    niche, city = split_query(query)
+    if not city:
+        raise RuntimeError("Напиши нишу и город, например: «стоматология Казань».")
+    selectors, category = niche_selectors(niche)
+    async with httpx.AsyncClient(timeout=30) as client:
+        geo = await geocode(client, city)
+        if not geo:
+            raise RuntimeError(f"Не нашёл город «{city}». Пиши так: «ниша город» или «ниша, город».")
+        if geo.get("osm_type") == "relation":
+            area_decl = f"area(id:{3600000000 + int(geo['osm_id'])})->.a;"
+            area_filter = "(area.a)"
+        else:  # город записан точкой: берём квадрат вокруг центра
+            lat, lon = float(geo["lat"]), float(geo["lon"])
+            area_decl = ""
+            area_filter = f"({lat - 0.12},{lon - 0.2},{lat + 0.12},{lon + 0.2})"
+        elements = await run_overpass(client, build_query(selectors, area_decl, area_filter))
+
+    city_name = (geo.get("display_name") or city).split(",")[0]
+    leads, seen, hidden = [], set(), 0
+    for el in elements:
+        tags = el.get("tags") or {}
+        name = tags.get("name")
+        if not name:
+            continue
+        oid = f"osm:{el['type']}/{el['id']}"
+        if oid in seen:
+            continue
+        seen.add(oid)
+        phone = pick_phone(tags.get("phone") or tags.get("contact:phone") or "")
+        if not phone:
+            continue
+        if oid in exclude:
+            hidden += 1
+            continue
+        street = f"{tags.get('addr:street', '')} {tags.get('addr:housenumber', '')}".strip()
+        socials = [lbl for key, lbl in (
+            ("contact:instagram", "instagram"), ("instagram", "instagram"),
+            ("contact:telegram", "telegram"), ("contact:vk", "vkontakte"), ("vk", "vkontakte"),
+            ("contact:whatsapp", "whatsapp"), ("contact:facebook", "facebook"), ("facebook", "facebook"),
+        ) if tags.get(key)]
+        leads.append({
+            "dgis_id": oid,
+            "name": name,
+            "address": ", ".join(x for x in (city_name, street) if x),
+            "phone": phone,
+            "socials": ", ".join(sorted(set(socials))),
+        })
+        if len(leads) >= MAX_LEADS:
+            break
+    return leads, hidden, {"seen": len(elements), "city": city_name, "category": category}
+
+
+async def search(query: str, exclude: set) -> tuple[list[dict], int, dict]:
+    if SOURCE == "2gis":
+        return await search_2gis(query, exclude)
+    return await search_osm(query, exclude)
 
 
 # ---------- ИИ ----------
@@ -365,6 +557,14 @@ async def handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if not leads:
         extra = f" ({hidden} уже в работе, скрыл)" if hidden else ""
+        if SOURCE != "2gis":
+            await wait.edit_text(
+                f"Новых компаний без сайта не нашёл{extra}.\n\n"
+                f"🔍 Город: {st.get('city')}, подходящих записей на карте: {st['seen']}.\n\n"
+                "В OpenStreetMap мало данных по малому бизнесу. Попробуй крупный город, "
+                "другую формулировку ниши («автосервис», «барбершоп», «стоматология») "
+                "или запятую: «ниша, город».")
+            return
         text = (f"Новых компаний без сайта не нашёл{extra}.\n\n"
                 f"🔍 Диагностика: 2ГИС отдал {st['seen']} компаний, "
                 f"с сайтом — {st['with_site']}, без телефона в данных — {st['no_phone']}.")
